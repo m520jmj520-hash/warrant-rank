@@ -9,7 +9,7 @@ from scipy.stats import norm
 from datetime import datetime
 
 st.set_page_config(page_title="WarrantRank V6.1", page_icon="📈", layout="wide")
-st.title("📈 WarrantRank V6.1｜90 天 +0.10 達標機率診斷版")
+st.title("📈 WarrantRank V6.2｜標的名稱對照修正版")
 st.caption("認購＋認售｜報價 ≤ 0.20 元｜剩餘天數 120～180 天｜模型達標機率至少 50%")
 
 MAX_PRICE = 0.20
@@ -160,18 +160,57 @@ def load_tpex():
     return pd.DataFrame(rows), f"上櫃基本資料 {len(basic)} 筆／行情 {len(quotes)} 筆", eb or eq
 
 # ---------- probabilistic target model ----------
-def get_underlying_ticker(row):
+def normalize_name(value):
+    if value is None or pd.isna(value):
+        return ""
+    text = str(value).strip()
+    text = re.sub(r"[\s　()（）股份有限公司、,，．.\-_/]+", "", text)
+    return text
+
+def load_underlying_name_map():
+    """以交易所每日股票/ETF行情建立名稱→代號對照；權證基本資料未提供獨立標的代號時使用。"""
+    mapping = {}
+    # TWSE listed shares and ETFs
+    twse_rows, _ = fetch_json("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL")
+    for item in as_rows(twse_rows):
+        code = str(getv(item, "Code", "證券代號", "公司代號") or "").strip()
+        name = getv(item, "Name", "證券名稱", "公司名稱")
+        key = normalize_name(name)
+        if code and key:
+            mapping.setdefault(key, set()).add((code, "TW"))
+    # TPEx listed shares and ETFs
+    tpex_rows, _ = fetch_json("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes")
+    for item in as_rows(tpex_rows):
+        code = str(getv(item, "SecuritiesCompanyCode", "公司代號", "證券代號") or "").strip()
+        name = getv(item, "CompanyName", "公司名稱", "證券名稱")
+        key = normalize_name(name)
+        if code and key:
+            mapping.setdefault(key, set()).add((code, "TWO"))
+    return mapping
+
+def get_underlying_ticker(row, name_map=None):
     raw_value = row.get("標的代號")
     raw = "" if pd.isna(raw_value) else str(raw_value).strip()
     m = re.search(r"(?<!\d)(\d{4,6})(?!\d)", raw)
-    if not m:
-        name_value = row.get("標的")
-        raw_name = "" if pd.isna(name_value) else str(name_value)
-        m = re.search(r"(?<!\d)(\d{4,6})(?!\d)", raw_name)
-    if not m:
-        return None
-    code = m.group(1)
-    return [f"{code}.TW", f"{code}.TWO"]
+    if m:
+        code = m.group(1)
+        return [f"{code}.TW", f"{code}.TWO"]
+
+    name_value = row.get("標的")
+    raw_name = "" if pd.isna(name_value) else str(name_value).strip()
+    m = re.search(r"(?<!\d)(\d{4,6})(?!\d)", raw_name)
+    if m:
+        code = m.group(1)
+        return [f"{code}.TW", f"{code}.TWO"]
+
+    # TWSE 欄位「標的證券/指數」通常只有名稱，必須用上市/上櫃行情名稱反查代號。
+    key = normalize_name(raw_name)
+    if key and name_map:
+        matches = name_map.get(key, set())
+        if len(matches) == 1:
+            code, market = next(iter(matches))
+            return [f"{code}.{market}"]
+    return None
 
 def bs_price(spot, strike, tau, sigma, is_call):
     spot = np.asarray(spot, dtype=float)
@@ -291,8 +330,9 @@ def score_candidates(df, progress_callback=None):
     df["標的代號"] = df.get("標的代號", pd.Series(index=df.index, dtype=object))
     df["行使比例"] = pd.to_numeric(df.get("行使比例"), errors="coerce")
     ticker_map = {}
+    name_map = load_underlying_name_map()
     for _, row in df.iterrows():
-        tickers = get_underlying_ticker(row)
+        tickers = get_underlying_ticker(row, name_map)
         if tickers:
             diag["辨識到標的代號"] += 1
             ticker_map[row["代號"]] = tuple(tickers)
@@ -424,7 +464,7 @@ st.caption("掃描時間：" + datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 if data.empty:
     st.warning(
         "目前沒有取得符合所有條件且具備可辨識行情的權證。"
-        "這不代表市場沒有符合條件的標的；請展開資料來源狀態檢查行情端點。"
+        "請查看診斷區的標的辨識與歷史行情數量；未能唯一對應的名稱會保守排除。"
     )
 else:
     st.success(f"找到 {len(data):,} 檔符合條件的權證")
