@@ -8,8 +8,8 @@ import yfinance as yf
 from scipy.stats import norm
 from datetime import datetime
 
-st.set_page_config(page_title="WarrantRank V6", page_icon="📈", layout="wide")
-st.title("📈 WarrantRank V6｜90 天 +0.10 達標機率")
+st.set_page_config(page_title="WarrantRank V6.1", page_icon="📈", layout="wide")
+st.title("📈 WarrantRank V6.1｜90 天 +0.10 達標機率診斷版")
 st.caption("認購＋認售｜報價 ≤ 0.20 元｜剩餘天數 120～180 天｜模型達標機率至少 50%")
 
 MAX_PRICE = 0.20
@@ -161,10 +161,12 @@ def load_tpex():
 
 # ---------- probabilistic target model ----------
 def get_underlying_ticker(row):
-    raw = str(row.get("標的代號") or "").strip()
+    raw_value = row.get("標的代號")
+    raw = "" if pd.isna(raw_value) else str(raw_value).strip()
     m = re.search(r"(?<!\d)(\d{4,6})(?!\d)", raw)
     if not m:
-        raw_name = str(row.get("標的") or "")
+        name_value = row.get("標的")
+        raw_name = "" if pd.isna(name_value) else str(name_value)
         m = re.search(r"(?<!\d)(\d{4,6})(?!\d)", raw_name)
     if not m:
         return None
@@ -254,42 +256,79 @@ def estimate_target_probability(row, close):
     return probability, avg_days, hist_vol * 100, "模型估算"
 
 def score_candidates(df, progress_callback=None):
+    """回傳符合清單與逐關卡診斷；所有未通過項目保留淘汰原因供統計。"""
+    diag = {
+        "合併後總資料": len(df), "有有效報價": 0, "價格不高於0.20": 0,
+        "剩餘天數120至180": 0, "認購或認售": 0, "進入模型候選": 0,
+        "辨識到標的代號": 0, "取得標的歷史行情": 0, "具備定價必要欄位": 0,
+        "成功反推合理IV並完成模擬": 0, "達標機率至少50%": 0,
+    }
+    reason_counts = {}
     if df.empty:
-        return df
+        return df, diag, reason_counts
     df = df.copy()
     df["到期日"] = pd.to_datetime(df["到期日"], errors="coerce")
     today = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize()
     df["剩餘天數"] = (df["到期日"].dt.normalize() - today).dt.days
+    df["權證報價"] = pd.to_numeric(df["權證報價"], errors="coerce")
     df["一張價格"] = df["權證報價"] * LOT
     df["買賣價差"] = pd.to_numeric(df["賣價"], errors="coerce") - pd.to_numeric(df["買價"], errors="coerce")
     df["價差率%"] = (df["買賣價差"] / df["權證報價"] * 100).where(df["權證報價"] > 0)
-    df = df[df["權證報價"].gt(0) & df["權證報價"].le(MAX_PRICE) & df["剩餘天數"].between(MIN_DAYS, MAX_DAYS, inclusive="both") & df["方向"].isin(["認購", "認售"])].copy()
+
+    valid_quote = df["權證報價"].gt(0)
+    diag["有有效報價"] = int(valid_quote.sum())
+    under_cap = valid_quote & df["權證報價"].le(MAX_PRICE)
+    diag["價格不高於0.20"] = int(under_cap.sum())
+    in_days = under_cap & df["剩餘天數"].between(MIN_DAYS, MAX_DAYS, inclusive="both")
+    diag["剩餘天數120至180"] = int(in_days.sum())
+    valid_direction = in_days & df["方向"].isin(["認購", "認售"])
+    diag["認購或認售"] = int(valid_direction.sum())
+    df = df.loc[valid_direction].copy()
+    diag["進入模型候選"] = len(df)
+    if df.empty:
+        return df, diag, reason_counts
+
     df["標的代號"] = df.get("標的代號", pd.Series(index=df.index, dtype=object))
     df["行使比例"] = pd.to_numeric(df.get("行使比例"), errors="coerce")
-    unique = {}
+    ticker_map = {}
     for _, row in df.iterrows():
         tickers = get_underlying_ticker(row)
-        key = tuple(tickers) if tickers else None
-        if key and key not in unique:
-            unique[key] = load_underlying_history(tickers)
+        if tickers:
+            diag["辨識到標的代號"] += 1
+            ticker_map[row["代號"]] = tuple(tickers)
+    unique = {}
+    for tickers in set(ticker_map.values()):
+        unique[tickers] = load_underlying_history(list(tickers))
+    for _, tickers in ticker_map.items():
+        data = unique.get(tickers)
+        if data and data[1] is not None:
+            diag["取得標的歷史行情"] += 1
+
     probs, eta, hv, reasons = [], [], [], []
     for _, row in df.iterrows():
-        tickers = get_underlying_ticker(row)
-        data = unique.get(tuple(tickers)) if tickers else None
+        tickers = ticker_map.get(row["代號"])
+        data = unique.get(tickers) if tickers else None
         if not data or data[1] is None:
             p, t, v, reason = None, None, None, "無法辨識標的代號或取得歷史行情"
         else:
+            strike = number(row.get("履約價")); ratio = number(row.get("行使比例")); px = number(row.get("權證報價"))
+            if all(x is not None and np.isfinite(x) and x > 0 for x in [strike, ratio, px]):
+                diag["具備定價必要欄位"] += 1
             p, t, v, reason = estimate_target_probability(row, data[1])
         probs.append(p); eta.append(t); hv.append(v); reasons.append(reason)
+        reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        if p is not None:
+            diag["成功反推合理IV並完成模擬"] += 1
+            if p >= MIN_PROBABILITY:
+                diag["達標機率至少50%"] += 1
     df["90天達標機率%"] = probs
     df["預估達標天數"] = eta
     df["標的歷史波動率%"] = hv
     df["模型狀態"] = reasons
-    # Strict exclusion: missing estimates and probabilities below 50% are discarded.
     df = df[df["90天達標機率%"].notna() & df["90天達標機率%"].ge(MIN_PROBABILITY)].copy()
     df = df.sort_values(["90天達標機率%", "預估達標天數", "權證報價"], ascending=[False, True, True]).reset_index(drop=True)
     df.insert(0, "排名", range(1, len(df) + 1))
-    return df
+    return df, diag, reason_counts
 
 def run_scan(progress_callback=None):
     def report(percent, message):
@@ -322,9 +361,9 @@ def run_scan(progress_callback=None):
         if col not in all_df:
             all_df[col] = None
     report(78, "正在計算到期天數、權證價格與一張成本…")
-    result = score_candidates(all_df)
+    result, diagnostics, reason_counts = score_candidates(all_df)
     report(92, "篩選條件與排序完成，正在整理結果…")
-    return result, [
+    return result, diagnostics, reason_counts, [
         f"上市基本資料：{len(listed):,} 筆",
         f"上市行情：{len(listed_q):,} 筆",
         s3,
@@ -355,7 +394,7 @@ def update_progress(percent, message):
     progress_label.caption(message)
 
 with st.status("正在執行權證掃描…", expanded=True) as scan_status:
-    data, statuses = run_scan(update_progress)
+    data, diagnostics, reason_counts, statuses = run_scan(update_progress)
     progress_bar.progress(100, text="100%｜掃描完成")
     progress_label.success(f"掃描完成，共整理出 {len(data):,} 檔符合條件的權證。")
     scan_status.update(
@@ -367,6 +406,18 @@ with st.status("正在執行權證掃描…", expanded=True) as scan_status:
 with st.expander("資料來源狀態"):
     for s in statuses:
         st.write("• " + s)
+
+with st.expander("V6.1 篩選診斷（查看權證在哪一步被淘汰）", expanded=True):
+    st.caption("這裡列出每個關卡的剩餘筆數。不同關卡是逐步篩選，不代表每一欄數字可以相加。")
+    order = ["合併後總資料", "有有效報價", "價格不高於0.20", "剩餘天數120至180", "認購或認售", "進入模型候選", "辨識到標的代號", "取得標的歷史行情", "具備定價必要欄位", "成功反推合理IV並完成模擬", "達標機率至少50%"]
+    for key in order:
+        st.write(f"**{key}：** {diagnostics.get(key, 0):,} 檔")
+    if reason_counts:
+        st.markdown("**模型淘汰原因**")
+        reason_df = pd.DataFrame([{"原因": k, "檔數": v} for k, v in sorted(reason_counts.items(), key=lambda x: -x[1])])
+        st.dataframe(reason_df, use_container_width=True, hide_index=True)
+    else:
+        st.caption("目前沒有進入模型的權證，因此尚無模型淘汰原因可統計。")
 
 st.caption("掃描時間：" + datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
@@ -400,7 +451,7 @@ else:
     st.download_button(
         "下載排序結果 CSV",
         data=data.to_csv(index=False).encode("utf-8-sig"),
-        file_name="warrantrank_v5.csv",
+        file_name="warrantrank_v6_1.csv",
         mime="text/csv"
     )
 
