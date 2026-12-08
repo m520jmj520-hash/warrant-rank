@@ -7,7 +7,7 @@ from datetime import datetime
 
 st.set_page_config(page_title="WarrantRank V5", page_icon="📈", layout="wide")
 st.title("📈 WarrantRank V5｜高波動短週期權證排序")
-st.caption("認購＋認售｜報價 ≤ 0.20 元｜剩餘天數至少 61 天")
+st.caption("認購＋認售｜報價 ≤ 0.20 元｜剩餘天數 90～180 天")
 
 MAX_PRICE = 0.20
 MIN_DAYS = 61
@@ -165,7 +165,7 @@ def score_candidates(df):
     df = df[
         df["權證報價"].gt(0)
         & df["權證報價"].le(MAX_PRICE)
-        & df["剩餘天數"].gt(60)  # 嚴格硬篩選：61 天以上；60 天及以下全部排除
+        & df["剩餘天數"].between(90, 180, inclusive="both")  # 嚴格硬篩選：90～180 天，含兩端
         & df["方向"].isin(["認購", "認售"])
     ].copy()
 
@@ -185,10 +185,10 @@ def score_candidates(df):
         df["價差品質分"].fillna(0) * 0.5
     ).round(1)
     df["分數說明"] = "流動性代理分；非波動率／報酬預測"
-    # 防呆驗證：任何 <= 60 天的資料都不允許進入最終清單
-    df = df[df["剩餘天數"] > 60].copy()
-    if not df.empty and (df["剩餘天數"] <= 60).any():
-        raise RuntimeError("剩餘天數篩選失敗：發現 60 天或以下的權證")
+    # 防呆驗證：最終清單只能包含 90～180 天的權證
+    df = df[df["剩餘天數"].between(90, 180, inclusive="both")].copy()
+    if not df.empty and not df["剩餘天數"].between(90, 180, inclusive="both").all():
+        raise RuntimeError("剩餘天數篩選失敗：發現 90～180 天以外的權證")
 
     df = df.sort_values(
         ["綜合排序分", "剩餘天數", "一張價格"],
@@ -242,11 +242,11 @@ def run_scan(progress_callback=None):
 st.markdown("### 篩選條件")
 a,b,c = st.columns(3)
 a.metric("權證價格上限", "0.20 元")
-b.metric("剩餘天數", "至少 61 天")
+b.metric("剩餘天數", "90～180 天")
 c.metric("權證方向", "認購＋認售")
 
 st.info(
-    "硬性條件：權證報價 ≤ 0.20 元、剩餘天數 > 60（即至少 61 天）、認購＋認售。"
+    "硬性條件：權證報價 ≤ 0.20 元、剩餘天數介於 90～180 天（含兩端）、認購＋認售。"
     "排序先以可取得的成交量與價差作流動性代理；這不是高波動或未來報酬預測。"
 )
 
@@ -318,4 +318,4 @@ st.write(
     "計算 ATR%、20 日歷史波動率，再串接權證 Delta、Gamma、Theta、IV。"
     "這些欄位若來源沒有提供，會明確顯示缺值，不會用成交量或價差冒充波動率。"
 )
-st.caption("硬性篩選：價格 ≤ 0.20 元｜剩餘天數 > 60（61 天以上）｜認購＋認售。60 天及以下不會進入結果。")
+st.caption("硬性篩選：價格 ≤ 0.20 元｜剩餘天數 90～180 天（含兩端）｜認購＋認售。90 天以下及 180 天以上不會進入結果。")
