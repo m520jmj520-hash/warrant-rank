@@ -8,8 +8,8 @@ import yfinance as yf
 from scipy.stats import norm
 from datetime import datetime
 
-st.set_page_config(page_title="WarrantRank V6.1", page_icon="📈", layout="wide")
-st.title("📈 WarrantRank V6.2｜標的名稱對照修正版")
+st.set_page_config(page_title="WarrantRank V6.4", page_icon="📈", layout="wide")
+st.title("📈 WarrantRank V6.4｜官方標的代號直接對照")
 st.caption("認購＋認售｜報價 ≤ 0.20 元｜剩餘天數 120～180 天｜模型達標機率至少 50%")
 
 MAX_PRICE = 0.20
@@ -30,26 +30,49 @@ def fetch_json(url, params=None):
     except Exception as e:
         return None, str(e)
 
+def normalize_key(value):
+    """Normalize Chinese API field labels: full-width punctuation, spaces and separators."""
+    import unicodedata
+    value = unicodedata.normalize("NFKC", str(value)).strip().lower()
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]", "", value)
+
 def getv(row, *names):
-    # TWSE API 基本資料是 dict；行情逐列迭代後是 pandas.Series。
-    # 兩種都必須支援，否則行情欄位會全部變成 None。
+    """Read dict/Series fields despite full-width slash, parentheses, spaces or minor label variants."""
     if not isinstance(row, (dict, pd.Series)):
         return None
-    normalized = {str(k).strip().replace(" ", ""): k for k in row.keys()}
+    keys = list(row.keys())
+    normalized = {normalize_key(k): k for k in keys}
     for name in names:
-        key = normalized.get(name.replace(" ", ""))
-        if key is not None and row.get(key) not in (None, ""):
-            return row.get(key)
+        target = normalize_key(name)
+        if target in normalized:
+            value = row.get(normalized[target])
+            if value is not None and str(value).strip() not in ("", "nan", "None", "-"):
+                return value
+    # Fallback: accept a source label that contains the requested core label.
+    # Use only sufficiently distinctive labels to avoid matching unrelated fields.
+    for name in names:
+        target = normalize_key(name)
+        if len(target) >= 4:
+            for nk, original in normalized.items():
+                if target in nk or nk in target:
+                    value = row.get(original)
+                    if value is not None and str(value).strip() not in ("", "nan", "None", "-"):
+                        return value
     return None
 
 def number(v):
     if v is None:
         return None
-    s = str(v).strip().replace(",", "").replace("--", "")
-    if s in ("", "-", "X", "nan", "None"):
+    s = str(v).strip().replace(",", "").replace("，", "")
+    if s in ("", "-", "--", "X", "nan", "None"):
+        return None
+    # API numeric fields may append 元、%、股等 display units.
+    m = re.search(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", s)
+    if not m:
         return None
     try:
-        return float(s)
+        value = float(m.group(0))
+        return value if np.isfinite(value) else None
     except Exception:
         return None
 
@@ -76,7 +99,18 @@ def as_rows(data):
 
 # ---------- TWSE ----------
 def load_twse_basic():
+    # t187ap37_L 提供權證契約欄位；t187ap36_L 另提供「權證代號→標的代號」
+    # 兩份官方資料必須以權證代號合併，不能期待 t187ap37_L 有獨立標的代號欄。
     data, err = fetch_json("https://openapi.twse.com.tw/v1/opendata/t187ap37_L")
+    ref_data, ref_err = fetch_json("https://openapi.twse.com.tw/v1/opendata/t187ap36_L")
+    ref_map = {}
+    for x in as_rows(ref_data):
+        warrant_code = str(getv(x, "權證代號") or "").strip()
+        underlying_code = str(getv(x, "標的代號") or "").strip()
+        underlying_name = str(getv(x, "標的名稱") or "").strip()
+        if warrant_code:
+            ref_map[warrant_code] = (underlying_code, underlying_name)
+
     rows = []
     for x in as_rows(data):
         code = str(getv(x, "權證代號") or "").strip()
@@ -84,17 +118,28 @@ def load_twse_basic():
         if not code or not name:
             continue
         typ = str(getv(x, "權證類型", "權證型態") or "")
+        ref_code, ref_name = ref_map.get(code, ("", ""))
+        raw_underlying = str(getv(x, "標的證券/指數", "標的證券", "標的名稱") or "").strip()
+        underlying_code = ref_code or ""
+        underlying_name = ref_name or raw_underlying
         rows.append({
             "市場": "上市", "代號": code, "名稱": name,
             "權證類型": typ,
             "方向": "認售" if ("認售" in typ or "售" in typ) else ("認購" if ("認購" in typ or "購" in typ) else "未知"),
-            "標的": getv(x, "標的證券/指數", "標的證券", "標的名稱"),
-            "標的代號": getv(x, "標的證券代號", "標的代號", "標的股票代號"),
-            "履約價": number(getv(x, "履約價格", "履約價")),
-            "行使比例": number(getv(x, "行使比例", "履約比例", "認購(售)比例", "比例")),
+            "標的": underlying_name,
+            "標的代號": underlying_code,
+            "履約價": number(getv(x, "最新履約價格(元)/履約指數", "最新履約價格(元)", "最新履約價格", "最新履約價", "履約價格", "履約價")),
+            # TWSE field is underlying delivery quantity PER 1,000 warrant units.
+            # Convert to underlying shares per one warrant unit for option repricing.
+            "行使比例": (number(getv(x, "最新標的履約配發數量(每仟單位權證)", "最新標的履約配發數量", "行使比例", "履約比例", "認購(售)比例", "比例")) / 1000
+                if number(getv(x, "最新標的履約配發數量(每仟單位權證)", "最新標的履約配發數量")) is not None
+                else number(getv(x, "行使比例", "履約比例", "認購(售)比例", "比例"))),
             "到期日": parse_date(getv(x, "最後交易日", "到期日")),
         })
-    return pd.DataFrame(rows), err
+    note = f"上市標的代號對照：{len(ref_map):,} 筆"
+    if ref_err:
+        note += f"（對照來源錯誤：{ref_err}）"
+    return pd.DataFrame(rows), err, note
 
 def load_twse_quotes():
     date = datetime.now().strftime("%Y%m%d")
@@ -126,6 +171,8 @@ def tpex_endpoint(endpoint):
     return as_rows(data), err
 
 def load_tpex():
+    # 櫃買中心 WARRANTINFO 權證基本資料包含「標的證券代號／名稱」；
+    # 依官方欄位名稱直接讀取，不再用股票名稱反查。
     basic, eb = tpex_endpoint("tpex_warrant_issue")
     if not basic:
         basic, eb = tpex_endpoint("mopsfin_t187ap37_O")
@@ -142,16 +189,18 @@ def load_tpex():
             continue
         b = bmap.get(code, {})
         typ = str(getv(b, "權證類型", "權證型態") or getv(q, "權證類型", "權證型態") or "")
+        underlying_code = str(getv(b, "標的證券代號", "標的代號", "標的股票代號", "連結標的代號") or "").strip()
+        underlying_name = str(getv(b, "標的證券名稱", "標的名稱", "標的證券/指數", "標的") or "").strip()
         rows.append({
             "市場": "上櫃", "代號": code,
-            "名稱": getv(q, "名稱", "權證名稱") or getv(b, "權證名稱", "權證簡稱", "名稱") or "",
+            "名稱": getv(q, "名稱", "權證名稱") or getv(b, "權證中文名稱", "權證名稱", "權證簡稱", "名稱") or "",
             "權證類型": typ,
             "方向": "認售" if ("認售" in typ or "售" in typ) else ("認購" if ("認購" in typ or "購" in typ) else "未知"),
-            "標的": getv(b, "標的證券/指數", "標的名稱", "標的"),
-            "標的代號": getv(b, "標的證券代號", "標的代號", "標的股票代號"),
-            "履約價": number(getv(b, "履約價格", "履約價")),
-            "行使比例": number(getv(b, "行使比例", "履約比例", "認購(售)比例", "比例")),
-            "到期日": parse_date(getv(b, "最後交易日", "到期日") or getv(q, "最後交易日", "到期日")),
+            "標的": underlying_name,
+            "標的代號": underlying_code,
+            "履約價": number(getv(b, "最新履約價格(元)", "最新履約價格", "最新履約價", "履約價格", "履約價")),
+            "行使比例": number(getv(b, "最新行使比例", "最新行使比例(%)", "行使比例", "履約比例", "認購(售)比例", "比例")),
+            "到期日": parse_date(getv(b, "最後交易日", "到期日", "到期(履約截止)日期") or getv(q, "最後交易日", "到期日")),
             "權證報價": number(getv(q, "收市價", "收盤價", "收盤", "成交價")),
             "買價": number(getv(q, "最後買價", "買價", "最佳買價")),
             "賣價": number(getv(q, "最後賣價", "賣價", "最佳賣價")),
@@ -160,56 +209,21 @@ def load_tpex():
     return pd.DataFrame(rows), f"上櫃基本資料 {len(basic)} 筆／行情 {len(quotes)} 筆", eb or eq
 
 # ---------- probabilistic target model ----------
-def normalize_name(value):
-    if value is None or pd.isna(value):
-        return ""
-    text = str(value).strip()
-    text = re.sub(r"[\s　()（）股份有限公司、,，．.\-_/]+", "", text)
-    return text
-
-def load_underlying_name_map():
-    """以交易所每日股票/ETF行情建立名稱→代號對照；權證基本資料未提供獨立標的代號時使用。"""
-    mapping = {}
-    # TWSE listed shares and ETFs
-    twse_rows, _ = fetch_json("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL")
-    for item in as_rows(twse_rows):
-        code = str(getv(item, "Code", "證券代號", "公司代號") or "").strip()
-        name = getv(item, "Name", "證券名稱", "公司名稱")
-        key = normalize_name(name)
-        if code and key:
-            mapping.setdefault(key, set()).add((code, "TW"))
-    # TPEx listed shares and ETFs
-    tpex_rows, _ = fetch_json("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes")
-    for item in as_rows(tpex_rows):
-        code = str(getv(item, "SecuritiesCompanyCode", "公司代號", "證券代號") or "").strip()
-        name = getv(item, "CompanyName", "公司名稱", "證券名稱")
-        key = normalize_name(name)
-        if code and key:
-            mapping.setdefault(key, set()).add((code, "TWO"))
-    return mapping
-
 def get_underlying_ticker(row, name_map=None):
+    """只接受交易所權證主檔提供的明確標的代號；不再猜名稱或任意嘗試市場後綴。"""
     raw_value = row.get("標的代號")
-    raw = "" if pd.isna(raw_value) else str(raw_value).strip()
-    m = re.search(r"(?<!\d)(\d{4,6})(?!\d)", raw)
-    if m:
-        code = m.group(1)
-        return [f"{code}.TW", f"{code}.TWO"]
-
-    name_value = row.get("標的")
-    raw_name = "" if pd.isna(name_value) else str(name_value).strip()
-    m = re.search(r"(?<!\d)(\d{4,6})(?!\d)", raw_name)
-    if m:
-        code = m.group(1)
-        return [f"{code}.TW", f"{code}.TWO"]
-
-    # TWSE 欄位「標的證券/指數」通常只有名稱，必須用上市/上櫃行情名稱反查代號。
-    key = normalize_name(raw_name)
-    if key and name_map:
-        matches = name_map.get(key, set())
-        if len(matches) == 1:
-            code, market = next(iter(matches))
-            return [f"{code}.{market}"]
+    if raw_value is None or pd.isna(raw_value):
+        return None
+    raw = str(raw_value).strip()
+    m = re.fullmatch(r"(\d{4,6})", raw)
+    if not m:
+        return None
+    code = m.group(1)
+    market = str(row.get("市場", "")).strip()
+    if market == "上市":
+        return [f"{code}.TW"]
+    if market == "上櫃":
+        return [f"{code}.TWO"]
     return None
 
 def bs_price(spot, strike, tau, sigma, is_call):
@@ -259,8 +273,9 @@ def estimate_target_probability(row, close):
     if not all(v is not None and np.isfinite(v) and v > 0 for v in [spot, strike, ratio, warrant_px]):
         return None, None, None, "缺少標的現價／履約價／行使比例／權證報價"
     if ratio > 1:
-        # Some sources express conversion ratio as a percentage (e.g. 10 means 10%).
-        ratio = ratio / 100 if ratio > 1 else ratio
+        # TPEx latest exercise ratio is commonly published as percent (e.g. 10 = 10%).
+        # TWSE delivery quantity has already been divided by 1,000 during ingestion.
+        ratio = ratio / 100
     tau = days_left / 365.0
     option_value = warrant_px / ratio
     is_call = row.get("方向") == "認購"
@@ -298,7 +313,7 @@ def score_candidates(df, progress_callback=None):
     """回傳符合清單與逐關卡診斷；所有未通過項目保留淘汰原因供統計。"""
     diag = {
         "合併後總資料": len(df), "有有效報價": 0, "價格不高於0.20": 0,
-        "剩餘天數120至180": 0, "認購或認售": 0, "進入模型候選": 0,
+        "剩餘天數120至180": 0, "認購或認售": 0, "進入模型候選": 0, "權證主檔直接提供標的代號": 0,
         "辨識到標的代號": 0, "取得標的歷史行情": 0, "具備定價必要欄位": 0,
         "成功反推合理IV並完成模擬": 0, "達標機率至少50%": 0,
     }
@@ -330,9 +345,9 @@ def score_candidates(df, progress_callback=None):
     df["標的代號"] = df.get("標的代號", pd.Series(index=df.index, dtype=object))
     df["行使比例"] = pd.to_numeric(df.get("行使比例"), errors="coerce")
     ticker_map = {}
-    name_map = load_underlying_name_map()
+    diag["權證主檔直接提供標的代號"] = int(df["標的代號"].fillna("").astype(str).str.strip().ne("").sum())
     for _, row in df.iterrows():
-        tickers = get_underlying_ticker(row, name_map)
+        tickers = get_underlying_ticker(row)
         if tickers:
             diag["辨識到標的代號"] += 1
             ticker_map[row["代號"]] = tuple(tickers)
@@ -352,7 +367,8 @@ def score_candidates(df, progress_callback=None):
             p, t, v, reason = None, None, None, "無法辨識標的代號或取得歷史行情"
         else:
             strike = number(row.get("履約價")); ratio = number(row.get("行使比例")); px = number(row.get("權證報價"))
-            if all(x is not None and np.isfinite(x) and x > 0 for x in [strike, ratio, px]):
+            spot = float(data[1].iloc[-1]) if data and data[1] is not None and len(data[1]) else None
+            if all(x is not None and np.isfinite(x) and x > 0 for x in [spot, strike, ratio, px]):
                 diag["具備定價必要欄位"] += 1
             p, t, v, reason = estimate_target_probability(row, data[1])
         probs.append(p); eta.append(t); hv.append(v); reasons.append(reason)
@@ -376,7 +392,7 @@ def run_scan(progress_callback=None):
             progress_callback(percent, message)
 
     report(5, "正在連線證交所，取得上市權證基本資料…")
-    listed, e1 = load_twse_basic()
+    listed, e1, listed_ref_note = load_twse_basic()
 
     report(22, "上市基本資料完成，正在取得上市權證行情…")
     listed_q, e2 = load_twse_quotes()
@@ -405,6 +421,7 @@ def run_scan(progress_callback=None):
     report(92, "篩選條件與排序完成，正在整理結果…")
     return result, diagnostics, reason_counts, [
         f"上市基本資料：{len(listed):,} 筆",
+        listed_ref_note,
         f"上市行情：{len(listed_q):,} 筆",
         s3,
         f"上市基本資料錯誤：{e1 or '無'}",
@@ -447,9 +464,9 @@ with st.expander("資料來源狀態"):
     for s in statuses:
         st.write("• " + s)
 
-with st.expander("V6.1 篩選診斷（查看權證在哪一步被淘汰）", expanded=True):
-    st.caption("這裡列出每個關卡的剩餘筆數。不同關卡是逐步篩選，不代表每一欄數字可以相加。")
-    order = ["合併後總資料", "有有效報價", "價格不高於0.20", "剩餘天數120至180", "認購或認售", "進入模型候選", "辨識到標的代號", "取得標的歷史行情", "具備定價必要欄位", "成功反推合理IV並完成模擬", "達標機率至少50%"]
+with st.expander("V6.4 欄位讀取診斷（查看權證在哪一步被淘汰）", expanded=True):
+    st.caption("這裡列出每個關卡的剩餘筆數。定價必要欄位包含標的現價、履約價、行使比例及權證報價。不同關卡是逐步篩選，不代表每一欄數字可以相加。")
+    order = ["合併後總資料", "有有效報價", "價格不高於0.20", "剩餘天數120至180", "認購或認售", "進入模型候選", "權證主檔直接提供標的代號", "辨識到標的代號", "取得標的歷史行情", "具備定價必要欄位", "成功反推合理IV並完成模擬", "達標機率至少50%"]
     for key in order:
         st.write(f"**{key}：** {diagnostics.get(key, 0):,} 檔")
     if reason_counts:
@@ -458,6 +475,7 @@ with st.expander("V6.1 篩選診斷（查看權證在哪一步被淘汰）", exp
         st.dataframe(reason_df, use_container_width=True, hide_index=True)
     else:
         st.caption("目前沒有進入模型的權證，因此尚無模型淘汰原因可統計。")
+    st.caption("V6.4 欄位讀取已支援全形／半形括號、斜線及單位文字；上市履約配發數量會依每仟單位換算成每單位行使比例。")
 
 st.caption("掃描時間：" + datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
@@ -491,7 +509,7 @@ else:
     st.download_button(
         "下載排序結果 CSV",
         data=data.to_csv(index=False).encode("utf-8-sig"),
-        file_name="warrantrank_v6_1.csv",
+        file_name="warrantrank_v6_4.csv",
         mime="text/csv"
     )
 
