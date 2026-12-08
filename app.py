@@ -3,14 +3,21 @@ import pandas as pd
 import requests
 import re
 import math
+import numpy as np
+import yfinance as yf
+from scipy.stats import norm
 from datetime import datetime
 
-st.set_page_config(page_title="WarrantRank V5", page_icon="📈", layout="wide")
-st.title("📈 WarrantRank V5｜高波動短週期權證排序")
-st.caption("認購＋認售｜報價 ≤ 0.20 元｜剩餘天數 90～180 天")
+st.set_page_config(page_title="WarrantRank V6", page_icon="📈", layout="wide")
+st.title("📈 WarrantRank V6｜90 天 +0.10 達標機率")
+st.caption("認購＋認售｜報價 ≤ 0.20 元｜剩餘天數 120～180 天｜模型達標機率至少 50%")
 
 MAX_PRICE = 0.20
-MIN_DAYS = 61
+MIN_DAYS = 120
+MAX_DAYS = 180
+FORECAST_DAYS = 90
+MIN_PROBABILITY = 50.0
+SIMULATIONS = 10000
 LOT = 1000
 HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
 
@@ -82,7 +89,9 @@ def load_twse_basic():
             "權證類型": typ,
             "方向": "認售" if ("認售" in typ or "售" in typ) else ("認購" if ("認購" in typ or "購" in typ) else "未知"),
             "標的": getv(x, "標的證券/指數", "標的證券", "標的名稱"),
+            "標的代號": getv(x, "標的證券代號", "標的代號", "標的股票代號"),
             "履約價": number(getv(x, "履約價格", "履約價")),
+            "行使比例": number(getv(x, "行使比例", "履約比例", "認購(售)比例", "比例")),
             "到期日": parse_date(getv(x, "最後交易日", "到期日")),
         })
     return pd.DataFrame(rows), err
@@ -139,7 +148,9 @@ def load_tpex():
             "權證類型": typ,
             "方向": "認售" if ("認售" in typ or "售" in typ) else ("認購" if ("認購" in typ or "購" in typ) else "未知"),
             "標的": getv(b, "標的證券/指數", "標的名稱", "標的"),
+            "標的代號": getv(b, "標的證券代號", "標的代號", "標的股票代號"),
             "履約價": number(getv(b, "履約價格", "履約價")),
+            "行使比例": number(getv(b, "行使比例", "履約比例", "認購(售)比例", "比例")),
             "到期日": parse_date(getv(b, "最後交易日", "到期日") or getv(q, "最後交易日", "到期日")),
             "權證報價": number(getv(q, "收市價", "收盤價", "收盤", "成交價")),
             "買價": number(getv(q, "最後買價", "買價", "最佳買價")),
@@ -148,52 +159,135 @@ def load_tpex():
         })
     return pd.DataFrame(rows), f"上櫃基本資料 {len(basic)} 筆／行情 {len(quotes)} 筆", eb or eq
 
-# ---------- scoring ----------
-def score_candidates(df):
+# ---------- probabilistic target model ----------
+def get_underlying_ticker(row):
+    raw = str(row.get("標的代號") or "").strip()
+    m = re.search(r"(?<!\d)(\d{4,6})(?!\d)", raw)
+    if not m:
+        raw_name = str(row.get("標的") or "")
+        m = re.search(r"(?<!\d)(\d{4,6})(?!\d)", raw_name)
+    if not m:
+        return None
+    code = m.group(1)
+    return [f"{code}.TW", f"{code}.TWO"]
+
+def bs_price(spot, strike, tau, sigma, is_call):
+    spot = np.asarray(spot, dtype=float)
+    tau = np.maximum(np.asarray(tau, dtype=float), 1e-8)
+    sigma = max(float(sigma), 1e-6)
+    root = sigma * np.sqrt(tau)
+    d1 = (np.log(np.maximum(spot, 1e-12) / strike) + 0.5 * sigma * sigma * tau) / root
+    d2 = d1 - root
+    if is_call:
+        return spot * norm.cdf(d1) - strike * norm.cdf(d2)
+    return strike * norm.cdf(-d2) - spot * norm.cdf(-d1)
+
+def implied_volatility(target_option_value, spot, strike, tau, is_call):
+    lo, hi = 0.01, 5.0
+    for _ in range(70):
+        mid = (lo + hi) / 2
+        value = float(bs_price(spot, strike, tau, mid, is_call))
+        if value > target_option_value:
+            hi = mid
+        else:
+            lo = mid
+    return (lo + hi) / 2
+
+def load_underlying_history(tickers):
+    for ticker in tickers or []:
+        try:
+            hist = yf.download(ticker, period="6mo", interval="1d", auto_adjust=True, progress=False, threads=False)
+            if hist is not None and not hist.empty:
+                close = hist["Close"]
+                if isinstance(close, pd.DataFrame):
+                    close = close.iloc[:, 0]
+                close = pd.to_numeric(close, errors="coerce").dropna()
+                if len(close) >= 40:
+                    return ticker, close
+        except Exception:
+            pass
+    return None, None
+
+def estimate_target_probability(row, close):
+    """Zero-drift GBM Monte Carlo + Black-Scholes repricing; model estimate, not a guarantee."""
+    spot = float(close.iloc[-1])
+    strike = number(row.get("履約價"))
+    ratio = number(row.get("行使比例"))
+    warrant_px = number(row.get("權證報價"))
+    days_left = int(row.get("剩餘天數"))
+    if not all(v is not None and np.isfinite(v) and v > 0 for v in [spot, strike, ratio, warrant_px]):
+        return None, None, None, "缺少標的現價／履約價／行使比例／權證報價"
+    if ratio > 1:
+        # Some sources express conversion ratio as a percentage (e.g. 10 means 10%).
+        ratio = ratio / 100 if ratio > 1 else ratio
+    tau = days_left / 365.0
+    option_value = warrant_px / ratio
+    is_call = row.get("方向") == "認購"
+    iv = implied_volatility(option_value, spot, strike, tau, is_call)
+    if not np.isfinite(iv) or iv < 0.03 or iv > 3.0:
+        return None, None, None, "隱含波動率超出合理計算範圍"
+    returns = np.log(close / close.shift(1)).dropna().tail(60)
+    if len(returns) < 30:
+        return None, None, None, "標的歷史資料不足"
+    hist_vol = float(returns.std(ddof=1) * np.sqrt(252))
+    if not np.isfinite(hist_vol) or hist_vol <= 0:
+        return None, None, None, "無法計算標的歷史波動率"
+    # Conservative volatility input: lower of historical vol and implied vol, to avoid optimistic extrapolation.
+    sigma = min(hist_vol, iv)
+    steps = min(FORECAST_DAYS, days_left - 1)
+    dt = 1 / 252
+    rng = np.random.default_rng(20261208)
+    z = rng.standard_normal((SIMULATIONS, steps))
+    log_returns = (-0.5 * sigma * sigma * dt) + sigma * np.sqrt(dt) * z
+    paths = spot * np.exp(np.cumsum(log_returns, axis=1))
+    target = warrant_px + 0.10
+    hit = np.zeros(SIMULATIONS, dtype=bool)
+    first_hit = np.full(SIMULATIONS, np.nan)
+    for day in range(steps):
+        remaining_tau = max((days_left - day - 1) / 365.0, 1e-6)
+        theoretical = bs_price(paths[:, day], strike, remaining_tau, iv, is_call) * ratio
+        newly_hit = (~hit) & (theoretical >= target)
+        first_hit[newly_hit] = day + 1
+        hit |= newly_hit
+    probability = float(hit.mean() * 100)
+    avg_days = float(np.nanmean(first_hit)) if hit.any() else None
+    return probability, avg_days, hist_vol * 100, "模型估算"
+
+def score_candidates(df, progress_callback=None):
     if df.empty:
         return df
     df = df.copy()
     df["到期日"] = pd.to_datetime(df["到期日"], errors="coerce")
-    today = pd.Timestamp.now().normalize()
-    # 剩餘天數一律以「到期日 - 今日日期」計算，並以整數日為準
+    today = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize()
     df["剩餘天數"] = (df["到期日"].dt.normalize() - today).dt.days
     df["一張價格"] = df["權證報價"] * LOT
     df["買賣價差"] = pd.to_numeric(df["賣價"], errors="coerce") - pd.to_numeric(df["買價"], errors="coerce")
     df["價差率%"] = (df["買賣價差"] / df["權證報價"] * 100).where(df["權證報價"] > 0)
-
-    # Hard gates only. Do not invent Greeks or historical vol if source does not provide them.
-    df = df[
-        df["權證報價"].gt(0)
-        & df["權證報價"].le(MAX_PRICE)
-        & df["剩餘天數"].between(90, 180, inclusive="both")  # 嚴格硬篩選：90～180 天，含兩端
-        & df["方向"].isin(["認購", "認售"])
-    ].copy()
-
-    # Score is a transparent data-completeness / activity proxy, NOT predicted return.
-    # With official daily quote only, volume and spread can proxy liquidity, not volatility.
-    vol = pd.to_numeric(df["成交量"], errors="coerce").fillna(0)
-    spread_pct = pd.to_numeric(df["價差率%"], errors="coerce")
-    # log volume scaled to 0..100 among this scan; missing spread remains unknown.
-    if len(df) > 1 and vol.max() > 0:
-        df["成交活躍度分"] = (100 * (vol.clip(lower=0).apply(lambda x: math.log1p(x))) /
-                             math.log1p(max(vol.max(), 1))).round(1)
-    else:
-        df["成交活躍度分"] = 0.0
-    df["價差品質分"] = (100 - spread_pct.clip(lower=0, upper=100)).where(spread_pct.notna())
-    df["綜合排序分"] = (
-        df["成交活躍度分"] * 0.5 +
-        df["價差品質分"].fillna(0) * 0.5
-    ).round(1)
-    df["分數說明"] = "流動性代理分；非波動率／報酬預測"
-    # 防呆驗證：最終清單只能包含 90～180 天的權證
-    df = df[df["剩餘天數"].between(90, 180, inclusive="both")].copy()
-    if not df.empty and not df["剩餘天數"].between(90, 180, inclusive="both").all():
-        raise RuntimeError("剩餘天數篩選失敗：發現 90～180 天以外的權證")
-
-    df = df.sort_values(
-        ["綜合排序分", "剩餘天數", "一張價格"],
-        ascending=[False, False, True]
-    ).reset_index(drop=True)
+    df = df[df["權證報價"].gt(0) & df["權證報價"].le(MAX_PRICE) & df["剩餘天數"].between(MIN_DAYS, MAX_DAYS, inclusive="both") & df["方向"].isin(["認購", "認售"])].copy()
+    df["標的代號"] = df.get("標的代號", pd.Series(index=df.index, dtype=object))
+    df["行使比例"] = pd.to_numeric(df.get("行使比例"), errors="coerce")
+    unique = {}
+    for _, row in df.iterrows():
+        tickers = get_underlying_ticker(row)
+        key = tuple(tickers) if tickers else None
+        if key and key not in unique:
+            unique[key] = load_underlying_history(tickers)
+    probs, eta, hv, reasons = [], [], [], []
+    for _, row in df.iterrows():
+        tickers = get_underlying_ticker(row)
+        data = unique.get(tuple(tickers)) if tickers else None
+        if not data or data[1] is None:
+            p, t, v, reason = None, None, None, "無法辨識標的代號或取得歷史行情"
+        else:
+            p, t, v, reason = estimate_target_probability(row, data[1])
+        probs.append(p); eta.append(t); hv.append(v); reasons.append(reason)
+    df["90天達標機率%"] = probs
+    df["預估達標天數"] = eta
+    df["標的歷史波動率%"] = hv
+    df["模型狀態"] = reasons
+    # Strict exclusion: missing estimates and probabilities below 50% are discarded.
+    df = df[df["90天達標機率%"].notna() & df["90天達標機率%"].ge(MIN_PROBABILITY)].copy()
+    df = df.sort_values(["90天達標機率%", "預估達標天數", "權證報價"], ascending=[False, True, True]).reset_index(drop=True)
     df.insert(0, "排名", range(1, len(df) + 1))
     return df
 
@@ -246,8 +340,8 @@ b.metric("剩餘天數", "90～180 天")
 c.metric("權證方向", "認購＋認售")
 
 st.info(
-    "硬性條件：權證報價 ≤ 0.20 元、剩餘天數介於 90～180 天（含兩端）、認購＋認售。"
-    "排序先以可取得的成交量與價差作流動性代理；這不是高波動或未來報酬預測。"
+    "硬性條件：權證報價 ≤ 0.20 元、剩餘天數 120～180 天、認購＋認售。"
+    "以蒙地卡羅模擬估算 90 天內觸及目前報價 +0.10 元的機率；低於 50% 或資料不足者淘汰。"
 )
 
 if st.button("🔄 重新掃描權證", type="primary", use_container_width=True):
@@ -301,7 +395,7 @@ else:
                 f"標的：{r.get('標的') or '—'}｜履約價：{r.get('履約價') if pd.notna(r.get('履約價')) else '—'}"
                 f"｜買價：{bid}｜賣價：{ask}｜價差：{spread}｜成交量：{vol}"
             )
-            st.caption(f"流動性代理分：{r['綜合排序分']}｜{r['分數說明']}")
+            st.caption(f"90 天達標機率：{r['90天達標機率%']:.1f}%｜預估達標天數：{r['預估達標天數']:.1f} 天｜標的歷史波動率：{r['標的歷史波動率%']:.1f}%")
 
     st.download_button(
         "下載排序結果 CSV",
@@ -311,11 +405,7 @@ else:
     )
 
 st.divider()
-st.markdown("### 下一階段：真正的高波動評分")
-st.write(
-    "目前官方行情資料已用於價格、成交量與價差篩選。"
-    "要準確排序「高波動、短週期」，還需要標的股票至少 20–60 個交易日歷史價格，"
-    "計算 ATR%、20 日歷史波動率，再串接權證 Delta、Gamma、Theta、IV。"
-    "這些欄位若來源沒有提供，會明確顯示缺值，不會用成交量或價差冒充波動率。"
-)
-st.caption("硬性篩選：價格 ≤ 0.20 元｜剩餘天數 90～180 天（含兩端）｜認購＋認售。90 天以下及 180 天以上不會進入結果。")
+st.markdown("### 模型說明與限制")
+st.write("模型以標的近 60 個交易日歷史波動率與權證報價反推的隱含波動率，進行零漂移幾何布朗運動模擬，再以 Black-Scholes 重新估值，估算未來 90 天內權證報價是否曾觸及目前價格 +0.10 元。")
+st.warning("這是簡化模型估計，不是真實世界保證機率。模型假設波動率固定、利率與股利影響忽略，且標的代號、履約價、行使比例必須正確。資料不足、無法辨識標的或無法反推 IV 的權證會直接排除。")
+st.caption("硬性篩選：價格 ≤ 0.20 元｜剩餘天數 120～180 天（含兩端）｜認購＋認售｜90 天達標機率 ≥ 50%。")
