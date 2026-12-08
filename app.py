@@ -24,9 +24,11 @@ def fetch_json(url, params=None):
         return None, str(e)
 
 def getv(row, *names):
-    if not isinstance(row, dict):
+    # TWSE API 基本資料是 dict；行情逐列迭代後是 pandas.Series。
+    # 兩種都必須支援，否則行情欄位會全部變成 None。
+    if not isinstance(row, (dict, pd.Series)):
         return None
-    normalized = {str(k).strip().replace(" ", ""): k for k in row}
+    normalized = {str(k).strip().replace(" ", ""): k for k in row.keys()}
     for name in names:
         key = normalized.get(name.replace(" ", ""))
         if key is not None and row.get(key) not in (None, ""):
