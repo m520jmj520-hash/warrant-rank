@@ -6,10 +6,11 @@ import math
 import numpy as np
 import yfinance as yf
 from scipy.stats import norm
-from datetime import datetime
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
-st.set_page_config(page_title="WarrantRank V6.4", page_icon="📈", layout="wide")
-st.title("📈 WarrantRank V6.4｜官方標的代號直接對照")
+st.set_page_config(page_title="WarrantRank V6.5", page_icon="📈", layout="wide")
+st.title("📈 WarrantRank V6.5｜上市行情日期備援修正版")
 st.caption("認購＋認售｜報價 ≤ 0.20 元｜剩餘天數 120～180 天｜模型達標機率至少 50%")
 
 MAX_PRICE = 0.20
@@ -142,28 +143,59 @@ def load_twse_basic():
     return pd.DataFrame(rows), err, note
 
 def load_twse_quotes():
-    date = datetime.now().strftime("%Y%m%d")
-    data, err = fetch_json(
-        "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX",
-        {"date": date, "type": "0999", "response": "json"}
-    )
-    out = []
-    if isinstance(data, dict):
-        for t in data.get("tables", []):
-            fields, records = t.get("fields", []), t.get("data", [])
-            if fields and records:
+    """取得上市權證最近可用交易日行情；避免雲端 UTC 日期造成當日查詢落空。"""
+    taipei_today = datetime.now(ZoneInfo("Asia/Taipei")).date()
+    errors = []
+    # 盤中或非交易日，當日盤後資料可能尚未產生；逐日回退至最近可用交易日。
+    for offset in range(0, 11):
+        day = taipei_today - timedelta(days=offset)
+        date_text = day.strftime("%Y%m%d")
+        data, err = fetch_json(
+            "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX",
+            {"date": date_text, "type": "0999", "response": "json"}
+        )
+        if err:
+            errors.append(f"{date_text}:{err}")
+            continue
+        if not isinstance(data, dict):
+            errors.append(f"{date_text}:回傳格式不是 JSON 物件")
+            continue
+        if data.get("stat") not in (None, "OK"):
+            errors.append(f"{date_text}:{data.get('stat')}")
+            continue
+
+        out = []
+        for table in data.get("tables", []):
+            fields = table.get("fields", [])
+            records = table.get("data", [])
+            if not fields or not records:
+                continue
+            try:
                 frame = pd.DataFrame(records, columns=fields)
-                code_col = next((c for c in ["證券代號", "權證代號", "代號"] if c in frame.columns), None)
-                if code_col:
-                    for _, r in frame.iterrows():
-                        out.append({
-                            "代號": str(r.get(code_col, "")).strip(),
-                            "權證報價": number(getv(r, "收盤價", "成交價")),
-                            "買價": number(getv(r, "最後揭示買價", "最後買價", "買進價")),
-                            "賣價": number(getv(r, "最後揭示賣價", "最後賣價", "賣出價")),
-                            "成交量": number(getv(r, "成交股數", "成交數量", "成交量")),
-                        })
-    return pd.DataFrame(out), err
+            except Exception:
+                continue
+            code_col = next((c for c in frame.columns if normalize_key(c) in
+                             {normalize_key(x) for x in ["證券代號", "權證代號", "代號"]}), None)
+            if not code_col:
+                continue
+            for _, row in frame.iterrows():
+                code = str(row.get(code_col, "")).strip()
+                if not code or code.lower() == "nan":
+                    continue
+                # 僅保留可解析到報價或買賣價的權證列，避免把統計表混入。
+                close = number(getv(row, "收盤價", "成交價", "成交價格"))
+                bid = number(getv(row, "最後揭示買價", "最後買價", "買進價", "買進價格"))
+                ask = number(getv(row, "最後揭示賣價", "最後賣價", "賣出價", "賣出價格"))
+                volume = number(getv(row, "成交股數", "成交數量", "成交量"))
+                if close is None and bid is None and ask is None:
+                    continue
+                out.append({"代號": code, "權證報價": close, "買價": bid, "賣價": ask, "成交量": volume})
+        if out:
+            return pd.DataFrame(out).drop_duplicates(subset=["代號"], keep="last"), None
+        errors.append(f"{date_text}:查詢成功但沒有解析到權證行情")
+
+    detail = "；".join(errors[-4:]) if errors else "最近 11 個日曆日均無可用資料"
+    return pd.DataFrame(columns=["代號", "權證報價", "買價", "賣價", "成交量"]), detail
 
 # ---------- TPEx ----------
 def tpex_endpoint(endpoint):
@@ -464,7 +496,7 @@ with st.expander("資料來源狀態"):
     for s in statuses:
         st.write("• " + s)
 
-with st.expander("V6.4 欄位讀取診斷（查看權證在哪一步被淘汰）", expanded=True):
+with st.expander("V6.5 欄位讀取診斷（查看權證在哪一步被淘汰）", expanded=True):
     st.caption("這裡列出每個關卡的剩餘筆數。定價必要欄位包含標的現價、履約價、行使比例及權證報價。不同關卡是逐步篩選，不代表每一欄數字可以相加。")
     order = ["合併後總資料", "有有效報價", "價格不高於0.20", "剩餘天數120至180", "認購或認售", "進入模型候選", "權證主檔直接提供標的代號", "辨識到標的代號", "取得標的歷史行情", "具備定價必要欄位", "成功反推合理IV並完成模擬", "達標機率至少50%"]
     for key in order:
@@ -475,7 +507,7 @@ with st.expander("V6.4 欄位讀取診斷（查看權證在哪一步被淘汰）
         st.dataframe(reason_df, use_container_width=True, hide_index=True)
     else:
         st.caption("目前沒有進入模型的權證，因此尚無模型淘汰原因可統計。")
-    st.caption("V6.4 欄位讀取已支援全形／半形括號、斜線及單位文字；上市履約配發數量會依每仟單位換算成每單位行使比例。")
+    st.caption("V6.5 欄位讀取已支援全形／半形括號、斜線及單位文字；上市履約配發數量會依每仟單位換算成每單位行使比例。")
 
 st.caption("掃描時間：" + datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
@@ -509,7 +541,7 @@ else:
     st.download_button(
         "下載排序結果 CSV",
         data=data.to_csv(index=False).encode("utf-8-sig"),
-        file_name="warrantrank_v6_4.csv",
+        file_name="warrantrank_v6_5.csv",
         mime="text/csv"
     )
 
