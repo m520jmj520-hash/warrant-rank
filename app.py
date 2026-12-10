@@ -10,8 +10,8 @@ from scipy.stats import norm
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-st.set_page_config(page_title="WarrantRank V8", page_icon="📈", layout="wide")
-st.title("📈 WarrantRank V8｜20 日正報酬機率篩選模型")
+st.set_page_config(page_title="WarrantRank V9", page_icon="📈", layout="wide")
+st.title("📈 WarrantRank V9｜20 日正報酬機率篩選模型")
 st.caption("認購＋認售｜權證價格 ≤ 0.20 元｜剩餘天數 120～180 天｜價差率 ≤ 15%｜20 個交易日出場")
 
 MAX_PRICE = 0.20
@@ -124,14 +124,27 @@ def load_twse_basic():
         typ = str(getv(x, "權證類型", "權證型態") or "")
         ref_code, ref_name = ref_map.get(code, ("", ""))
         raw_underlying = str(getv(x, "標的證券/指數", "標的證券", "標的名稱") or "").strip()
-        underlying_code = ref_code or ""
-        underlying_name = ref_name or raw_underlying
+
+        # 安全優先：權證主檔的「標的證券/指數」作為名稱依據。
+        # 年度發行量統計表的代號對照若與權證主檔名稱不一致，不可直接套用，
+        # 否則可能把新日興權證配到鴻海等錯誤標的。
+        def clean_name(v):
+            return re.sub(r"[股份有限公司\s　]", "", str(v or "")).strip()
+        names_match = bool(raw_underlying and ref_name and
+                           clean_name(raw_underlying) == clean_name(ref_name))
+        underlying_code = ref_code if names_match else ""
+        underlying_name = raw_underlying or (ref_name if names_match else "")
+        mapping_status = "已核對" if names_match else (
+            "缺少主檔標的名稱" if not raw_underlying else
+            "標的對照不一致，已阻擋模擬"
+        )
         rows.append({
             "市場": "上市", "代號": code, "名稱": name,
             "權證類型": typ,
             "方向": "認售" if ("認售" in typ or "售" in typ) else ("認購" if ("認購" in typ or "購" in typ) else "未知"),
             "標的": underlying_name,
             "標的代號": underlying_code,
+            "標的核對狀態": mapping_status,
             "履約價": number(getv(x, "最新履約價格(元)/履約指數", "最新履約價格(元)", "最新履約價格", "最新履約價", "履約價格", "履約價")),
             # TWSE field is underlying delivery quantity PER 1,000 warrant units.
             # Convert to underlying shares per one warrant unit for option repricing.
@@ -391,8 +404,13 @@ def score_candidates(df, commission_rate, min_fee, progress_callback=None):
     if df.empty: return df, diag, reason_counts
     ticker_map = {}
     for _, row in df.iterrows():
+        # 上市權證若官方標的名稱與代號對照不一致，禁止進入行情下載及模擬。
+        mapping_status = str(row.get("標的核對狀態", ""))
+        if mapping_status and mapping_status != "已核對":
+            continue
         tickers = get_underlying_ticker(row)
-        if tickers: ticker_map[row["代號"]] = tuple(tickers)
+        if tickers:
+            ticker_map[row["代號"]] = tuple(tickers)
     unique = {t: load_underlying_history(list(t)) for t in set(ticker_map.values())}
     evs=[]; probs=[]; p05s=[]; medians=[]; hvs=[]; ivs=[]; sigmas=[]; avg_losses=[]; reasons=[]
     total = len(df)
@@ -400,7 +418,11 @@ def score_candidates(df, commission_rate, min_fee, progress_callback=None):
         tickers = ticker_map.get(row["代號"])
         data = unique.get(tickers) if tickers else None
         if not data or data[1] is None:
-            result = (None,None,None,None,"無法辨識標的代號或取得歷史行情")
+            mapping_status = str(row.get("標的核對狀態", ""))
+            if mapping_status and mapping_status != "已核對":
+                result = (None,None,None,None,mapping_status)
+            else:
+                result = (None,None,None,None,"無法辨識標的代號或取得歷史行情")
         else:
             diag["取得標的歷史行情"] += 1
             seed = int(datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y%m%d")) + int(re.sub(r"\D", "", str(row["代號"]))[-5:] or 0)
@@ -433,7 +455,7 @@ def score_candidates(df, commission_rate, min_fee, progress_callback=None):
     return df, diag, reason_counts
 
 # ---------- V7 user interface ----------
-st.markdown("### V8 篩選與模擬設定")
+st.markdown("### V9 篩選與模擬設定")
 c1,c2,c3,c4 = st.columns(4)
 c1.metric("權證價格上限", "0.20 元")
 c2.metric("剩餘天數", "120～180 天")
@@ -474,7 +496,7 @@ if st.session_state.v7_scan_requested or "v7_data" not in st.session_state:
         statuses = [f"上市基本資料：{len(listed):,} 筆", listed_ref_note, f"上市行情：{len(listed_q):,} 筆", s3,
                     f"上市基本資料錯誤：{e1 or '無'}", f"上市行情錯誤：{e2 or '無'}", f"上櫃來源錯誤：{e3 or '無'}"]
         update_progress(100, f"完成！共 {len(data)} 檔完成模型排序。")
-        scan_status.update(label=f"V8 掃描完成｜完成模型 {len(data):,} 檔", state="complete", expanded=False)
+        scan_status.update(label=f"V9 掃描完成｜完成模型 {len(data):,} 檔", state="complete", expanded=False)
     st.session_state.v7_data = data
     st.session_state.v7_diagnostics = diagnostics
     st.session_state.v7_reasons = reason_counts
@@ -539,7 +561,7 @@ try:
 except Exception: pass
 
 st.divider()
-st.markdown("### V8 模型說明與限制")
+st.markdown("### V9 模型說明與限制")
 st.write("每檔權證以 500,000 條路徑模擬標的未來 20 個交易日價格，使用 Black-Scholes 估算第 20 個交易日權證理論價值。波動率採近 60 個交易日 HV 與由目前權證中間報價反推的 IV 各 50% 混合。買進使用目前委賣價，出場使用模擬理論價再依目前相對半價差折減估算委買價；並扣除使用者設定的單邊手續費率與最低手續費。")
 st.warning("這是簡化模型，不是實際勝率或獲利保證。假設波動率固定、無風險利率與股利忽略、未來價差比例維持不變；未模擬造市商動態報價、跳空、漲跌停、流動性枯竭及成交滑價。期望報酬是模型路徑平均值，請先用歷史資料做樣本外驗證。每日 Top 5 CSV 儲存在 Streamlit 執行環境；雲端重啟或重新部署可能清除本機檔案，重要紀錄請定期下載備份。")
-st.caption("V8 篩選：價格 ≤ 0.20 元｜剩餘天數 120～180 天｜價差率 ≤ 15%｜每檔 500,000 次｜20 個交易日出場｜主排名正報酬機率 ≥ 50%，再按預期淨報酬排序。")
+st.caption("V9 篩選：價格 ≤ 0.20 元｜剩餘天數 120～180 天｜價差率 ≤ 15%｜每檔 500,000 次｜20 個交易日出場｜主排名正報酬機率 ≥ 50%，再按預期淨報酬排序。")
