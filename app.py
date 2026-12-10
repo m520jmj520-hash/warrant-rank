@@ -10,8 +10,8 @@ from scipy.stats import norm
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-st.set_page_config(page_title="WarrantRank V7", page_icon="📈", layout="wide")
-st.title("📈 WarrantRank V7｜20 日期望報酬模型")
+st.set_page_config(page_title="WarrantRank V8", page_icon="📈", layout="wide")
+st.title("📈 WarrantRank V8｜20 日正報酬機率篩選模型")
 st.caption("認購＋認售｜權證價格 ≤ 0.20 元｜剩餘天數 120～180 天｜價差率 ≤ 15%｜20 個交易日出場")
 
 MAX_PRICE = 0.20
@@ -19,6 +19,7 @@ MIN_DAYS = 120
 MAX_DAYS = 180
 FORECAST_DAYS = 20
 MAX_SPREAD_PCT = 15.0
+MIN_POSITIVE_PROB = 50.0
 SIMULATIONS = 500_000
 CHUNK_SIZE = 50_000
 LOT = 1000
@@ -332,12 +333,16 @@ def estimate_20d_ev(row, close, commission_rate, min_fee, seed, progress_callbac
         # Approximate future executable bid using today's relative half-spread.
         exit_bid = np.maximum(terminal_mid * (1 - half_spread), 0.0)
         exit_notional = exit_bid * LOT
-        sell_fee = np.maximum(min_fee, exit_notional * commission_rate)
-        pnl = exit_notional - sell_fee - total_cost
+        # 不允許「賣出手續費」讓零價值權證產生超過本金的額外損失：
+        # 若賣出所得低於最低手續費，淨賣出收入以 0 計（可選擇不賣出）。
+        raw_sell_fee = np.maximum(min_fee, exit_notional * commission_rate)
+        net_exit_proceeds = np.maximum(exit_notional - raw_sell_fee, 0.0)
+        pnl = net_exit_proceeds - total_cost
         ret = pnl / total_cost * 100
-        sum_pnl += float(pnl.sum()); sum_sq += float(np.square(pnl).sum())
+        # 防止數值誤差；買進權證的最大損失定義為全部買進成本。
+        ret = np.maximum(ret, -100.0)
         positive += int((pnl > 0).sum())
-        neg = pnl[pnl < 0]
+        neg = ret[ret < 0]
         if len(neg): loss_sum += float(neg.sum()); loss_count += len(neg)
         all_returns.append(ret.astype(np.float32))
         remaining -= n
@@ -347,8 +352,9 @@ def estimate_20d_ev(row, close, commission_rate, min_fee, seed, progress_callbac
     ev_pct = float(returns_arr.mean())
     positive_prob = positive / SIMULATIONS * 100
     p05 = float(np.percentile(returns_arr, 5))
+    median = float(np.percentile(returns_arr, 50))
     avg_loss = float(loss_sum / loss_count) if loss_count else 0.0
-    return ev_pct, positive_prob, p05, hv * 100, "模型估算", iv * 100, sigma * 100, p05, avg_loss
+    return ev_pct, positive_prob, p05, hv * 100, "模型估算", iv * 100, sigma * 100, median, avg_loss
 
 def score_candidates(df, commission_rate, min_fee, progress_callback=None):
     diag = {"合併後總資料": len(df), "有有效報價": 0, "價格不高於0.20": 0,
@@ -388,7 +394,7 @@ def score_candidates(df, commission_rate, min_fee, progress_callback=None):
         tickers = get_underlying_ticker(row)
         if tickers: ticker_map[row["代號"]] = tuple(tickers)
     unique = {t: load_underlying_history(list(t)) for t in set(ticker_map.values())}
-    evs=[]; probs=[]; p05s=[]; hvs=[]; ivs=[]; sigmas=[]; avg_losses=[]; reasons=[]
+    evs=[]; probs=[]; p05s=[]; medians=[]; hvs=[]; ivs=[]; sigmas=[]; avg_losses=[]; reasons=[]
     total = len(df)
     for idx, (_, row) in enumerate(df.iterrows(), start=1):
         tickers = ticker_map.get(row["代號"])
@@ -406,15 +412,16 @@ def score_candidates(df, commission_rate, min_fee, progress_callback=None):
             except Exception as e:
                 result = (None,None,None,None,f"模擬錯誤：{e}")
         if len(result) >= 9:
-            ev, prob, p05, hv, reason, iv, sigma, _, avg_loss = result
+            ev, prob, p05, hv, reason, iv, sigma, median, avg_loss = result
         else:
-            ev, prob, p05, hv, reason = result; iv=sigma=avg_loss=None
-        evs.append(ev); probs.append(prob); p05s.append(p05); hvs.append(hv); ivs.append(iv); sigmas.append(sigma); avg_losses.append(avg_loss); reasons.append(reason)
+            ev, prob, p05, hv, reason = result; iv=sigma=median=avg_loss=None
+        evs.append(ev); probs.append(prob); p05s.append(p05); medians.append(median); hvs.append(hv); ivs.append(iv); sigmas.append(sigma); avg_losses.append(avg_loss); reasons.append(reason)
         reason_counts[reason] = reason_counts.get(reason,0)+1
         if ev is not None: diag["完成50萬次模擬"] += 1
     df["20天預期淨報酬率%"] = evs
     df["20天正報酬機率%"] = probs
     df["20天報酬第5百分位%"] = p05s
+    df["20天報酬中位數%"] = medians
     df["平均虧損情境報酬%"] = avg_losses
     df["標的歷史波動率%"] = hvs
     df["權證隱含波動率%"] = ivs
@@ -426,13 +433,13 @@ def score_candidates(df, commission_rate, min_fee, progress_callback=None):
     return df, diag, reason_counts
 
 # ---------- V7 user interface ----------
-st.markdown("### V7 篩選與模擬設定")
+st.markdown("### V8 篩選與模擬設定")
 c1,c2,c3,c4 = st.columns(4)
 c1.metric("權證價格上限", "0.20 元")
 c2.metric("剩餘天數", "120～180 天")
 c3.metric("價差率上限", "15%")
 c4.metric("模擬規模", "每檔 50 萬次")
-st.info("硬性條件：權證報價 ≤ 0.20 元、剩餘天數 120～180 天、認購＋認售、有效雙邊報價、價差率 ≤ 15%。通過後以 20 個交易日後出場的預期淨報酬率排名；不再設定 50% 達標機率門檻。")
+st.info("硬性條件：權證報價 ≤ 0.20 元、剩餘天數 120～180 天、認購＋認售、有效雙邊報價、價差率 ≤ 15%。主排名另要求 20 個交易日正報酬機率 ≥ 50%；未達門檻者移至高風險觀察區，不混入 Top 5。")
 with st.sidebar:
     st.header("交易成本設定")
     commission_rate = st.number_input("單邊手續費率（例如 2.8 折約 0.0399%）", min_value=0.0, max_value=0.01, value=0.000399, step=0.00001, format="%.5f")
@@ -467,7 +474,7 @@ if st.session_state.v7_scan_requested or "v7_data" not in st.session_state:
         statuses = [f"上市基本資料：{len(listed):,} 筆", listed_ref_note, f"上市行情：{len(listed_q):,} 筆", s3,
                     f"上市基本資料錯誤：{e1 or '無'}", f"上市行情錯誤：{e2 or '無'}", f"上櫃來源錯誤：{e3 or '無'}"]
         update_progress(100, f"完成！共 {len(data)} 檔完成模型排序。")
-        scan_status.update(label=f"V7 掃描完成｜完成模型 {len(data):,} 檔", state="complete", expanded=False)
+        scan_status.update(label=f"V8 掃描完成｜完成模型 {len(data):,} 檔", state="complete", expanded=False)
     st.session_state.v7_data = data
     st.session_state.v7_diagnostics = diagnostics
     st.session_state.v7_reasons = reason_counts
@@ -477,7 +484,7 @@ if st.session_state.v7_scan_requested or "v7_data" not in st.session_state:
     if not data.empty:
         hist_path = "daily_top5_history.csv"
         today_str = datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y-%m-%d")
-        top = data.head(5).copy()
+        top = data[data["20天正報酬機率%"] >= MIN_POSITIVE_PROB].head(5).copy()
         top.insert(0,"掃描日期",today_str)
         try:
             if Path(hist_path).exists():
@@ -504,9 +511,13 @@ st.caption("掃描時間：" + datetime.now(ZoneInfo("Asia/Taipei")).strftime("%
 if data.empty:
     st.warning("目前沒有完成模擬的權證。請查看資料來源狀態與診斷，確認報價、標的行情及定價欄位是否完整。")
 else:
-    st.success(f"完成模型排序：{len(data):,} 檔；以下為 Top 5")
-    st.caption("模擬出場價為理論模型價格再依目前價差估算可賣出買價；這不是實際掛單成交保證。")
-    for _,r in data.head(5).iterrows():
+    eligible = data[data["20天正報酬機率%"] >= MIN_POSITIVE_PROB].copy()
+    watch = data[data["20天正報酬機率%"] < MIN_POSITIVE_PROB].copy()
+    st.success(f"完成模擬 {len(data):,} 檔｜符合 ≥50% 正報酬機率：{len(eligible):,} 檔｜高風險觀察：{len(watch):,} 檔")
+    st.caption("主排名只納入 20 天正報酬機率至少 50% 的權證，再按預期淨報酬率排序。模擬出場價是理論估值，不代表實際可成交報價。")
+    if eligible.empty:
+        st.warning("今天沒有權證達到 50% 正報酬機率門檻；不會硬湊 Top 5。")
+    for _,r in eligible.head(5).iterrows():
         with st.container(border=True):
             h1,h2=st.columns([4,1]); h1.markdown(f"**#{int(r['排名'])}　{r['代號']}　{r['名稱']}**"); h2.markdown(f"**{r['方向']}**")
             a,b,c=st.columns(3)
@@ -515,17 +526,20 @@ else:
             c.metric("第5百分位報酬",f"{r['20天報酬第5百分位%']:.2f}%")
             bid=f"{r['買價']:.3f}" if pd.notna(r['買價']) else "—"; ask=f"{r['賣價']:.3f}" if pd.notna(r['賣價']) else "—"
             st.caption(f"標的：{r.get('標的') or '—'}｜現價：{r['權證報價']:.3f}｜委買：{bid}｜委賣：{ask}｜價差率：{r['價差率%']:.2f}%｜剩餘：{int(r['剩餘天數'])} 天")
-            st.caption(f"HV：{r['標的歷史波動率%']:.1f}%｜IV：{r['權證隱含波動率%']:.1f}%｜模型波動率：{r['模型波動率%']:.1f}%｜20天平均虧損情境：{r['平均虧損情境報酬%']:.2f}%")
-    st.download_button("下載完整排名 CSV",data=data.to_csv(index=False).encode("utf-8-sig"),file_name="warrantrank_v7_results.csv",mime="text/csv")
+            st.caption(f"中位數報酬：{r['20天報酬中位數%']:.2f}%｜HV：{r['標的歷史波動率%']:.1f}%｜IV：{r['權證隱含波動率%']:.1f}%｜模型波動率：{r['模型波動率%']:.1f}%｜平均虧損情境：{r['平均虧損情境報酬%']:.2f}%")
+    if not watch.empty:
+        with st.expander(f"高風險觀察區（正報酬機率低於 50%）：{len(watch)} 檔"):
+            st.dataframe(watch.head(20), use_container_width=True, hide_index=True)
+    st.download_button("下載完整模擬結果 CSV",data=data.to_csv(index=False).encode("utf-8-sig"),file_name="warrantrank_v8_results.csv",mime="text/csv")
 
 try:
     if Path("daily_top5_history.csv").exists():
         hist_bytes=Path("daily_top5_history.csv").read_bytes()
-        st.download_button("下載每日 Top 5 歷史紀錄",data=hist_bytes,file_name="warrantrank_v7_daily_top5.csv",mime="text/csv")
+        st.download_button("下載每日 Top 5 歷史紀錄",data=hist_bytes,file_name="warrantrank_v8_daily_top5.csv",mime="text/csv")
 except Exception: pass
 
 st.divider()
-st.markdown("### V7 模型說明與限制")
+st.markdown("### V8 模型說明與限制")
 st.write("每檔權證以 500,000 條路徑模擬標的未來 20 個交易日價格，使用 Black-Scholes 估算第 20 個交易日權證理論價值。波動率採近 60 個交易日 HV 與由目前權證中間報價反推的 IV 各 50% 混合。買進使用目前委賣價，出場使用模擬理論價再依目前相對半價差折減估算委買價；並扣除使用者設定的單邊手續費率與最低手續費。")
 st.warning("這是簡化模型，不是實際勝率或獲利保證。假設波動率固定、無風險利率與股利忽略、未來價差比例維持不變；未模擬造市商動態報價、跳空、漲跌停、流動性枯竭及成交滑價。期望報酬是模型路徑平均值，請先用歷史資料做樣本外驗證。每日 Top 5 CSV 儲存在 Streamlit 執行環境；雲端重啟或重新部署可能清除本機檔案，重要紀錄請定期下載備份。")
-st.caption("V7 篩選：價格 ≤ 0.20 元｜剩餘天數 120～180 天｜價差率 ≤ 15%｜每檔 500,000 次｜20 個交易日出場｜按預期淨報酬排序。")
+st.caption("V8 篩選：價格 ≤ 0.20 元｜剩餘天數 120～180 天｜價差率 ≤ 15%｜每檔 500,000 次｜20 個交易日出場｜主排名正報酬機率 ≥ 50%，再按預期淨報酬排序。")
